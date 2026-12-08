@@ -11,6 +11,8 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from fertigation_feats.batch_resume.contracts import BatchInterrupted
+from fertigation_feats.batch_resume.resume_service import BatchResumeService
 from fertigation_feats.cli import FertigationEngine
 from fertigation_feats.core.fert_wal_store import FertigationDomainError
 
@@ -29,6 +31,21 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/fert/features",
         "summary": "Guard temporal leakage, bridge v1/v2/v3 schema, apply 3-tier probe fallback, and pack invariant batch frames",
+    },
+    {
+        "method": "POST",
+        "path": "/api/fert/batches/resume",
+        "summary": "Chunked checkpointed batch assembly with idempotent retry and contract-caliber adjudication",
+    },
+    {
+        "method": "GET",
+        "path": "/api/fert/batches/{batch_id}",
+        "summary": "Fetch batch ledger, segment checkpoints, and caliber adjudication verdict",
+    },
+    {
+        "method": "POST",
+        "path": "/api/fert/batches/{batch_id}/adjudicate",
+        "summary": "Rule which checkpoint segments remain usable under pinned or active contract caliber",
     },
     {
         "method": "POST",
@@ -137,6 +154,17 @@ class FertigationRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, result)
                 return
+            if path.startswith("/api/fert/batches/"):
+                batch_id = path[len("/api/fert/batches/"):].strip("/")
+                if not batch_id or "/" in batch_id:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error_code": "FGF_ROUTE_NOT_FOUND", "message": f"Unknown batch route: {path}"},
+                    )
+                    return
+                resume_service: BatchResumeService = self.server.resume_service  # type: ignore[attr-defined]
+                self._send_json(HTTPStatus.OK, resume_service.get_batch_status(batch_id))
+                return
 
             self._send_json(
                 HTTPStatus.NOT_FOUND,
@@ -156,11 +184,35 @@ class FertigationRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         engine: FertigationEngine = self.server.engine  # type: ignore[attr-defined]
+        resume_service: BatchResumeService = self.server.resume_service  # type: ignore[attr-defined]
         try:
             body = self._read_json_body()
             if path == "/api/fert/features":
+                # Opt-in resumable/idempotent path: clients may attach an
+                # idempotency_key/batch_id (or "resume": true) to the same
+                # feature payload so retries book the batch exactly once.
+                if body.get("idempotency_key") or body.get("batch_id") or body.get("resume"):
+                    result = resume_service.submit_or_resume(body)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
                 result = engine.assemble_features(body)
                 self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/fert/batches/resume":
+                try:
+                    result = resume_service.submit_or_resume(body)
+                except BatchInterrupted as exc:
+                    self._send_json(HTTPStatus.OK, {"status": "INTERRUPTED", **exc.to_dict()})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path.startswith("/api/fert/batches/") and path.endswith("/adjudicate"):
+                batch_id = path[len("/api/fert/batches/"):-len("/adjudicate")].strip("/")
+                mode = body.get("caliber_mode") if isinstance(body, dict) else None
+                self._send_json(
+                    HTTPStatus.OK,
+                    resume_service.adjudicate(batch_id, mode),
+                )
                 return
             if path == "/api/fert/contract/upgrade":
                 result = engine.upgrade_contract(body)
@@ -200,7 +252,10 @@ def create_server(
     resolved_host = host or os.environ.get("FGF_HOST", "0.0.0.0")
     resolved_port = int(port if port is not None else os.environ.get("FGF_PORT", "8000"))
     engine = FertigationEngine(db_path=db_path)
-    return FertigationHTTPServer((resolved_host, resolved_port), engine)
+    resume_service = BatchResumeService(engine=engine)
+    server = FertigationHTTPServer((resolved_host, resolved_port), engine)
+    server.resume_service = resume_service  # type: ignore[attr-defined]
+    return server
 
 
 def main() -> int:

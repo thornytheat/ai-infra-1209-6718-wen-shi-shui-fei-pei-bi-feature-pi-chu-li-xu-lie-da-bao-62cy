@@ -303,6 +303,30 @@ class FertigationEngine:
             out["export_receipt"] = receipt.to_dict()
         return out
 
+    def resume_batch(self, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        """Run/resume a chunked idempotent batch through the ``batch_resume`` subsystem.
+
+        The resume service reuses this engine's WAL store and contract hub while
+        keeping its own chunk-bounded content cache. A single service is cached on
+        the engine so repeated retries share the in-memory result replay cache.
+        """
+        from fertigation_feats.batch_resume.resume_service import BatchResumeService
+
+        service = getattr(self, "_batch_resume_service", None)
+        if service is None:
+            service = BatchResumeService(engine=self)
+            self._batch_resume_service = service
+        return service.submit_or_resume(payload, **kwargs)
+
+    def adjudicate_batch(self, batch_id: str, caliber_mode: str | None = None) -> dict[str, Any]:
+        from fertigation_feats.batch_resume.resume_service import BatchResumeService
+
+        service = getattr(self, "_batch_resume_service", None)
+        if service is None:
+            service = BatchResumeService(engine=self)
+            self._batch_resume_service = service
+        return service.adjudicate(batch_id, caliber_mode)
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -315,11 +339,67 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", help="Run nominal greenhouse telemetry sample pipeline")
     sub.add_parser("degraded", help="Run degraded burst & leakage sample pipeline")
 
+    def _add_assemble_args(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--input", required=True, help="Path to telemetry JSON payload")
+        parser.add_argument("--target-version", choices=["v1", "v2", "v3"])
+        parser.add_argument("--decision-ts", help="Override decision_ts in ISO-8601 UTC")
+        parser.add_argument("--pad-to-len", type=int, default=1)
+
     asm = sub.add_parser("assemble", help="Assemble feature frames from input JSON")
-    asm.add_argument("--input", required=True, help="Path to telemetry JSON payload")
-    asm.add_argument("--target-version", choices=["v1", "v2", "v3"])
-    asm.add_argument("--decision-ts", help="Override decision_ts in ISO-8601 UTC")
-    asm.add_argument("--pad-to-len", type=int, default=1)
+    _add_assemble_args(asm)
+    run_alias = sub.add_parser("run", help="Alias for assemble (run a feature batch)")
+    _add_assemble_args(run_alias)
+
+    resume = sub.add_parser(
+        "resume",
+        help="Chunked checkpointed assembly with idempotent retry and caliber adjudication",
+    )
+    resume.add_argument("--input", help="Path to telemetry JSON payload (dict batch)")
+    resume.add_argument("--events-jsonl", help="Path to a JSONL stream of raw events (single bench)")
+    resume.add_argument("--batch-id")
+    resume.add_argument("--idempotency-key")
+    resume.add_argument("--chunk-size", type=int, default=500)
+    resume.add_argument("--caliber-mode", choices=["pinned", "active"], default="pinned")
+    resume.add_argument("--fail-after-segments", type=int, default=None)
+    resume.add_argument("--adjudicate-only", action="store_true", help="Only rule on stored segments")
+    resume.add_argument("--bench-id", default="bench_stream")
+    resume.add_argument("--zone-id", default="zone_a_tomato")
+    resume.add_argument("--crop-stage", default="fruiting")
+    resume.add_argument("--source-version", default="v3")
+    resume.add_argument("--target-version", choices=["v1", "v2", "v3"])
+    resume.add_argument("--decision-ts", default="2026-12-06T08:00:00Z")
+
+    bench = sub.add_parser("bench", help="Benchmark 10k-reading resume peak memory vs full recompute")
+    bench.add_argument("--readings", type=int, default=10_000)
+    bench.add_argument("--chunk-size", type=int, default=250)
+    bench.add_argument("--workdir")
+    bench.add_argument("--threshold", type=float, default=0.30)
+    bench.add_argument("--keep", action="store_true")
+    bench.add_argument("--no-assert", action="store_true", help="Always exit 0 even if threshold misses")
+
+    fault = sub.add_parser(
+        "fault-replay",
+        help="Replay disconnect-retry idempotency and recipe-rollback caliber faults",
+    )
+    fault.add_argument("--readings", type=int, default=2_000)
+    fault.add_argument("--chunk-size", type=int, default=200)
+    fault.add_argument("--workdir")
+    fault.add_argument("--scenario", choices=["all", "idempotency", "rollback"], default="all")
+    fault.add_argument("--keep", action="store_true")
+
+    fuzz = sub.add_parser("fuzz", help="Alias of fault-replay adversarial verification")
+    fuzz.add_argument("--readings", type=int, default=2_000)
+    fuzz.add_argument("--chunk-size", type=int, default=200)
+    fuzz.add_argument("--workdir")
+    fuzz.add_argument("--scenario", choices=["all", "idempotency", "rollback"], default="all")
+    fuzz.add_argument("--keep", action="store_true")
+
+    adjudicate = sub.add_parser(
+        "adjudicate",
+        help="Rule which checkpoint segments of a batch remain usable under a contract caliber",
+    )
+    adjudicate.add_argument("--batch-id", required=True)
+    adjudicate.add_argument("--caliber-mode", choices=["pinned", "active"], default=None)
 
     upg = sub.add_parser("upgrade", help="Upgrade fertigation recipe contract")
     upg.add_argument("--expected-version", type=int, required=True)
@@ -346,6 +426,34 @@ def _build_parser() -> argparse.ArgumentParser:
 def run_cli(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    # Standalone verification workloads manage their own engines/workspaces and
+    # never touch the shared CLI database.
+    if args.command == "bench":
+        from fertigation_feats.batch_resume.memory_bench import run_memory_benchmark
+
+        report = run_memory_benchmark(
+            readings=int(args.readings),
+            chunk_size=int(args.chunk_size),
+            workdir=args.workdir,
+            threshold=float(args.threshold),
+            keep_workdir=bool(args.keep),
+        )
+        code = 0 if (args.no_assert or report["passed"]) else 1
+        return code, report
+
+    if args.command in {"fault-replay", "fuzz"}:
+        from fertigation_feats.batch_resume.fault_replay import run_fault_replay
+
+        report = run_fault_replay(
+            readings=int(args.readings),
+            chunk_size=int(args.chunk_size),
+            workdir=args.workdir,
+            scenario=str(args.scenario),
+            keep_workdir=bool(args.keep),
+        )
+        return (0 if report["passed"] else 1), report
+
     engine = FertigationEngine(db_path=args.db_path)
     try:
         if args.command == "demo":
@@ -354,7 +462,7 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
         if args.command == "degraded":
             payload = load_json_file(_sample_data_dir() / "degraded_probe_burst.json")
             return 0, engine.assemble_features(payload)
-        if args.command == "assemble":
+        if args.command in {"assemble", "run"}:
             payload = load_json_file(Path(args.input))
             if args.target_version:
                 payload["target_version"] = args.target_version
@@ -362,6 +470,66 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
                 payload["decision_ts"] = args.decision_ts
             payload["pad_to_len"] = args.pad_to_len
             return 0, engine.assemble_features(payload)
+        if args.command == "resume":
+            from fertigation_feats.batch_resume.contracts import BatchInterrupted, StreamSpec
+            from fertigation_feats.batch_resume.resume_service import BatchResumeService
+
+            resume_svc = BatchResumeService(engine=engine)
+            if args.adjudicate_only:
+                if not args.batch_id:
+                    raise FertigationDomainError(
+                        "FGF_VALIDATION_ERROR", "--batch-id is required with --adjudicate-only"
+                    )
+                return 0, resume_svc.adjudicate(args.batch_id, args.caliber_mode)
+
+            if args.events_jsonl:
+                spec = StreamSpec(
+                    batch_id=args.batch_id or f"stream-{Path(args.events_jsonl).stem}",
+                    idempotency_key=args.idempotency_key or args.batch_id
+                    or f"stream-key-{Path(args.events_jsonl).stem}",
+                    request_id=args.idempotency_key or args.batch_id
+                    or f"req-stream-{Path(args.events_jsonl).stem}",
+                    decision_ts=args.decision_ts,
+                    bench_id=args.bench_id,
+                    zone_id=args.zone_id,
+                    crop_stage=args.crop_stage,
+                    source_version=args.source_version,
+                    target_version=args.target_version,
+                    chunk_size=args.chunk_size,
+                    caliber_mode=args.caliber_mode,
+                    events_path=args.events_jsonl,
+                )
+                try:
+                    result = resume_svc.run_stream(
+                        spec, fail_after_segments=args.fail_after_segments
+                    )
+                except BatchInterrupted as exc:
+                    return 0, {"status": "INTERRUPTED", **exc.to_dict(),
+                               "hint": "re-run the same resume command with the same key to continue"}
+                return 0, result
+
+            if not args.input:
+                raise FertigationDomainError(
+                    "FGF_VALIDATION_ERROR", "--input or --events-jsonl is required for resume"
+                )
+            payload = load_json_file(Path(args.input))
+            if args.target_version:
+                payload["target_version"] = args.target_version
+            if args.decision_ts and args.decision_ts != "2026-12-06T08:00:00Z":
+                payload["decision_ts"] = args.decision_ts
+            try:
+                result = resume_svc.submit_or_resume(
+                    payload,
+                    idempotency_key=args.idempotency_key,
+                    batch_id=args.batch_id,
+                    chunk_size=args.chunk_size,
+                    caliber_mode=args.caliber_mode,
+                    fail_after_segments=args.fail_after_segments,
+                )
+            except BatchInterrupted as exc:
+                return 0, {"status": "INTERRUPTED", **exc.to_dict(),
+                           "hint": "re-run the same resume command with the same --idempotency-key to continue"}
+            return 0, result
         if args.command == "upgrade":
             patch = json.loads(args.rules_json) if args.rules_json else None
             return 0, engine.upgrade_contract(
@@ -383,6 +551,11 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
                     "note": args.note,
                 }
             )
+        if args.command == "adjudicate":
+            from fertigation_feats.batch_resume.resume_service import BatchResumeService
+
+            resume_svc = BatchResumeService(engine=engine)
+            return 0, resume_svc.adjudicate(args.batch_id, args.caliber_mode)
         if args.command == "audit":
             return 0, engine.query_audit(
                 limit=args.limit,

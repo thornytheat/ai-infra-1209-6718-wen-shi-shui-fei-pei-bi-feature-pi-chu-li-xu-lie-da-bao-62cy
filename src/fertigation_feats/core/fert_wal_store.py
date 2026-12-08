@@ -177,6 +177,15 @@ class ConfigCacheRegistry:
                     hook(old_hash, new_config_hash)
             return invalidated
 
+    def clear(self, module_name: str | None = None) -> None:
+        """Drop cached entries (used by chunked resume to bound peak memory)."""
+        with self._lock:
+            if module_name is None:
+                for bucket in self._caches.values():
+                    bucket.clear()
+            else:
+                self._caches.get(module_name, {}).clear()
+
 
 class FertWalStore:
     """SQLite WAL-backed persistence with BEGIN IMMEDIATE optimistic version locking."""
@@ -257,6 +266,58 @@ class FertWalStore:
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS fert_batch_ledger (
+                    batch_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    request_digest TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    caliber_mode TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    pin_version_num INTEGER NOT NULL,
+                    pin_schema_gen TEXT NOT NULL,
+                    pin_config_hash TEXT NOT NULL,
+                    pin_policy_json TEXT NOT NULL,
+                    active_config_hash_at_start TEXT NOT NULL,
+                    target_version TEXT NOT NULL,
+                    chunk_size INTEGER NOT NULL,
+                    total_benches INTEGER NOT NULL,
+                    total_segments INTEGER NOT NULL DEFAULT 0,
+                    completed_segments INTEGER NOT NULL DEFAULT 0,
+                    processed_events INTEGER NOT NULL DEFAULT 0,
+                    result_path TEXT,
+                    result_digest TEXT,
+                    audit_id INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    interruption_count INTEGER NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS fert_batch_segment (
+                    batch_id TEXT NOT NULL,
+                    bench_id TEXT NOT NULL,
+                    bench_order INTEGER NOT NULL,
+                    segment_index INTEGER NOT NULL,
+                    start_index INTEGER NOT NULL,
+                    end_index INTEGER NOT NULL,
+                    event_count INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    contract_version_num INTEGER NOT NULL,
+                    welford_state_json TEXT NOT NULL,
+                    rows_json TEXT NOT NULL,
+                    tier_counts_json TEXT NOT NULL,
+                    mux_counts_json TEXT NOT NULL,
+                    segment_digest TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (batch_id, bench_id, segment_index)
+                );
+                CREATE INDEX IF NOT EXISTS idx_fert_batch_segment_batch
+                    ON fert_batch_segment(batch_id, bench_order, segment_index);
                 """
             )
 
@@ -560,3 +621,384 @@ class FertWalStore:
                     for r in inv_rows
                 ],
             }
+
+    # ------------------------------------------------------------------
+    # Resumable batch ledger, idempotent accounting, and segment checkpoints
+    # ------------------------------------------------------------------
+
+    LEDGER_COLUMNS: tuple[str, ...] = (
+        "batch_id",
+        "idempotency_key",
+        "request_digest",
+        "request_id",
+        "status",
+        "caliber_mode",
+        "contract_id",
+        "pin_version_num",
+        "pin_schema_gen",
+        "pin_config_hash",
+        "pin_policy_json",
+        "active_config_hash_at_start",
+        "target_version",
+        "chunk_size",
+        "total_benches",
+        "total_segments",
+        "completed_segments",
+        "processed_events",
+        "result_path",
+        "result_digest",
+        "audit_id",
+        "attempts",
+        "interruption_count",
+        "meta_json",
+        "last_error",
+        "created_at",
+        "updated_at",
+        "completed_at",
+    )
+
+    def _row_to_ledger(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = {col: row[col] for col in self.LEDGER_COLUMNS if col in row.keys()}
+        data["pin_policy"] = json.loads(data.pop("pin_policy_json", "{}") or "{}")
+        data["meta"] = json.loads(data.pop("meta_json", "{}") or "{}")
+        for int_col in (
+            "pin_version_num",
+            "chunk_size",
+            "total_benches",
+            "total_segments",
+            "completed_segments",
+            "processed_events",
+            "audit_id",
+            "attempts",
+            "interruption_count",
+        ):
+            if data.get(int_col) is not None:
+                data[int_col] = int(data[int_col])
+        return data
+
+    def insert_batch_ledger(self, ledger: dict[str, Any]) -> dict[str, Any]:
+        """Insert a new RUNNING batch ledger. Raises sqlite3.IntegrityError on key clash."""
+        now = utc_now_iso()
+        payload = dict(ledger)
+        payload.setdefault("status", "RUNNING")
+        payload.setdefault("attempts", 0)
+        payload.setdefault("interruption_count", 0)
+        payload.setdefault("completed_segments", 0)
+        payload.setdefault("processed_events", 0)
+        payload.setdefault("total_segments", 0)
+        payload.setdefault("meta_json", "{}")
+        payload.setdefault("created_at", now)
+        payload["updated_at"] = now
+        payload["pin_policy_json"] = json.dumps(
+            payload.pop("pin_policy", {}), sort_keys=True, ensure_ascii=False
+        )
+        payload["meta_json"] = json.dumps(
+            payload.pop("meta", {}), sort_keys=True, ensure_ascii=False
+        )
+        cols = [c for c in self.LEDGER_COLUMNS if c in payload]
+        placeholders = ",".join("?" for _ in cols)
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO fert_batch_ledger ({','.join(cols)}) VALUES ({placeholders})",
+                [payload[c] for c in cols],
+            )
+        return self.get_batch_ledger(batch_id=payload["batch_id"])  # type: ignore[return-value]
+
+    def get_batch_ledger(
+        self,
+        batch_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not batch_id and not idempotency_key:
+            raise FertigationDomainError(
+                "FGF_VALIDATION_ERROR", "batch_id or idempotency_key is required"
+            )
+        with self._lock:
+            if batch_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM fert_batch_ledger WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM fert_batch_ledger WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+        return self._row_to_ledger(row) if row is not None else None
+
+    def update_batch_ledger(self, batch_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "status",
+            "caliber_mode",
+            "total_segments",
+            "completed_segments",
+            "processed_events",
+            "result_path",
+            "result_digest",
+            "audit_id",
+            "attempts",
+            "interruption_count",
+            "last_error",
+            "completed_at",
+        }
+        sets: list[str] = []
+        values: list[Any] = []
+        for key, value in updates.items():
+            if key not in allowed:
+                continue
+            if key == "meta":
+                key = "meta_json"
+                value = json.dumps(value, sort_keys=True, ensure_ascii=False)
+            sets.append(f"{key} = ?")
+            values.append(value)
+        if "meta" in updates:
+            sets.append("meta_json = ?")
+            values.append(json.dumps(updates["meta"], sort_keys=True, ensure_ascii=False))
+        sets.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(batch_id)
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE fert_batch_ledger SET {', '.join(sets)} WHERE batch_id = ?",
+                values,
+            )
+        ledger = self.get_batch_ledger(batch_id=batch_id)
+        assert ledger is not None
+        return ledger
+
+    def increment_batch_attempt(self, batch_id: str, *, interrupted: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if interrupted:
+                self._conn.execute(
+                    """
+                    UPDATE fert_batch_ledger
+                    SET attempts = attempts + 1,
+                        interruption_count = interruption_count + 1,
+                        updated_at = ?
+                    WHERE batch_id = ?
+                    """,
+                    (utc_now_iso(), batch_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE fert_batch_ledger
+                    SET attempts = attempts + 1, updated_at = ?
+                    WHERE batch_id = ?
+                    """,
+                    (utc_now_iso(), batch_id),
+                )
+        ledger = self.get_batch_ledger(batch_id=batch_id)
+        assert ledger is not None
+        return ledger
+
+    def upsert_segment_checkpoint(self, segment: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        welford_json = json.dumps(segment["welford_state"], sort_keys=True)
+        rows_json = json.dumps(segment["rows"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        tier_json = json.dumps(segment.get("tier_counts", {}), sort_keys=True)
+        mux_json = json.dumps(segment.get("mux_counts", {}), sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO fert_batch_segment (
+                    batch_id, bench_id, bench_order, segment_index, start_index, end_index,
+                    event_count, config_hash, contract_version_num, welford_state_json,
+                    rows_json, tier_counts_json, mux_counts_json, segment_digest,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(batch_id, bench_id, segment_index) DO UPDATE SET
+                    bench_order = excluded.bench_order,
+                    start_index = excluded.start_index,
+                    end_index = excluded.end_index,
+                    event_count = excluded.event_count,
+                    config_hash = excluded.config_hash,
+                    contract_version_num = excluded.contract_version_num,
+                    welford_state_json = excluded.welford_state_json,
+                    rows_json = excluded.rows_json,
+                    tier_counts_json = excluded.tier_counts_json,
+                    mux_counts_json = excluded.mux_counts_json,
+                    segment_digest = excluded.segment_digest,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    segment["batch_id"],
+                    segment["bench_id"],
+                    int(segment.get("bench_order", 0)),
+                    int(segment["segment_index"]),
+                    int(segment["start_index"]),
+                    int(segment["end_index"]),
+                    int(segment["event_count"]),
+                    segment["config_hash"],
+                    int(segment.get("contract_version_num", 0)),
+                    welford_json,
+                    rows_json,
+                    tier_json,
+                    mux_json,
+                    segment["segment_digest"],
+                    segment.get("status", "COMMITTED"),
+                    now,
+                    now,
+                ),
+            )
+
+    def list_segment_checkpoints(
+        self,
+        batch_id: str,
+        *,
+        include_rows: bool = True,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM fert_batch_segment
+                WHERE batch_id = ?
+                ORDER BY bench_order ASC, bench_id ASC, segment_index ASC
+                """,
+                (batch_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "batch_id": row["batch_id"],
+                "bench_id": row["bench_id"],
+                "bench_order": int(row["bench_order"]),
+                "segment_index": int(row["segment_index"]),
+                "start_index": int(row["start_index"]),
+                "end_index": int(row["end_index"]),
+                "event_count": int(row["event_count"]),
+                "config_hash": row["config_hash"],
+                "contract_version_num": int(row["contract_version_num"]),
+                "welford_state": json.loads(row["welford_state_json"]),
+                "rows_json": row["rows_json"],
+                "tier_counts": json.loads(row["tier_counts_json"]),
+                "mux_counts": json.loads(row["mux_counts_json"]),
+                "segment_digest": row["segment_digest"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            if include_rows:
+                item["rows"] = json.loads(row["rows_json"])
+            result.append(item)
+        return result
+
+    def iter_segment_rows(
+        self, batch_id: str, bench_id: str
+    ) -> Any:
+        """Yield (segment_index, rows_list, tier_counts, mux_counts) in order without fetching all."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT segment_index, rows_json, tier_counts_json, mux_counts_json
+                FROM fert_batch_segment
+                WHERE batch_id = ? AND bench_id = ?
+                ORDER BY segment_index ASC
+                """,
+                (batch_id, bench_id),
+            ).fetchall()
+        for row in rows:
+            yield (
+                int(row["segment_index"]),
+                json.loads(row["rows_json"]),
+                json.loads(row["tier_counts_json"]),
+                json.loads(row["mux_counts_json"]),
+            )
+
+    def count_audit_records(self, request_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM fert_audit_archive WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def complete_batch_with_audit(
+        self,
+        batch_id: str,
+        *,
+        request_id: str,
+        config_hash: str,
+        schema_gen: str,
+        bench_count: int,
+        truncated_future_count: int,
+        fallback_summary: dict[str, Any],
+        frame_digest: str,
+        status: str,
+        result_path: str | None,
+        result_digest: str | None,
+        meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically book the audit row and mark the batch COMPLETED exactly once.
+
+        Returns ``already_completed=True`` with the original audit id when a retry
+        wins the race; callers must then serve the stored result instead of booking again.
+        """
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                ledger_row = self._conn.execute(
+                    "SELECT * FROM fert_batch_ledger WHERE batch_id = ?",
+                    (batch_id,),
+                ).fetchone()
+                if ledger_row is None:
+                    raise FertigationDomainError(
+                        "FGF_BATCH_NOT_FOUND", f"Unknown batch_id: {batch_id}"
+                    )
+                if ledger_row["status"] == "COMPLETED" and ledger_row["audit_id"] is not None:
+                    self._conn.execute("COMMIT")
+                    return {
+                        "already_completed": True,
+                        "audit_id": int(ledger_row["audit_id"]),
+                        "result_path": ledger_row["result_path"],
+                        "result_digest": ledger_row["result_digest"],
+                    }
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO fert_audit_archive (
+                        request_id, config_hash, schema_gen, bench_count,
+                        truncated_future_count, fallback_summary_json, frame_digest,
+                        status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        request_id,
+                        config_hash,
+                        schema_gen,
+                        bench_count,
+                        truncated_future_count,
+                        json.dumps(fallback_summary, sort_keys=True, ensure_ascii=False),
+                        frame_digest,
+                        status,
+                        now,
+                    ),
+                )
+                audit_id = int(cur.lastrowid)
+                self._conn.execute(
+                    """
+                    UPDATE fert_batch_ledger
+                    SET status = 'COMPLETED', audit_id = ?, result_path = ?,
+                        result_digest = ?, meta_json = ?, completed_at = ?, updated_at = ?
+                    WHERE batch_id = ?
+                    """,
+                    (
+                        audit_id,
+                        result_path,
+                        result_digest,
+                        json.dumps(meta, sort_keys=True, ensure_ascii=False),
+                        now,
+                        now,
+                        batch_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return {
+                    "already_completed": False,
+                    "audit_id": audit_id,
+                    "result_path": result_path,
+                    "result_digest": result_digest,
+                }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise

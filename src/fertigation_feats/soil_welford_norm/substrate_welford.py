@@ -113,6 +113,65 @@ def compute_safe_alert_metrics(
     )
 
 
+def z_score_for_channel(
+    raw_val: Any,
+    channel: str,
+    stats: ChannelStats,
+) -> float:
+    """Compute the exact standardized value used by :func:`normalize_substrate_stream`.
+
+    The guard conditions (empty stream, missing/non-finite value, boolean, and
+    zero-variance clamp) are shared by the batch path and the streaming resume
+    finalizer so both calibers produce bit-identical z-scores.
+    """
+    if (
+        stats.is_empty
+        or raw_val is None
+        or isinstance(raw_val, bool)
+        or not math.isfinite(float(raw_val))
+    ):
+        return 0.0
+    if stats.is_zero_variance:
+        return 0.0
+    return (float(raw_val) - stats.mean) / stats.std_safe
+
+
+def build_normalized_points(
+    records: list[dict[str, Any]],
+    stats_by_ch: dict[str, ChannelStats],
+) -> tuple[NormalizedSubstratePoint, ...]:
+    """Second pass: score every record against finalized Welford statistics."""
+    points: list[NormalizedSubstratePoint] = []
+    zero_var_channels = tuple(
+        sorted(ch for ch, st in stats_by_ch.items() if st.is_zero_variance)
+    )
+    for rec in records:
+        z_scores: dict[str, float] = {}
+        for ch in SUBSTRATE_CHANNELS:
+            z_scores[ch] = z_score_for_channel(rec.get(ch), ch, stats_by_ch[ch])
+        points.append(
+            NormalizedSubstratePoint(
+                event_id=str(rec.get("event_id", "")),
+                z_scores=z_scores,
+                zero_variance_channels=zero_var_channels,
+            )
+        )
+    return tuple(points)
+
+
+def compute_alert_balance_for_records(
+    records: list[dict[str, Any]],
+    z_points: tuple[NormalizedSubstratePoint, ...] | list[NormalizedSubstratePoint],
+) -> StreamBalanceMetrics:
+    """Recompute hyper-bin truth vs |ec_z|>=1.5 prediction alert balance."""
+    truth_alerts: list[bool] = []
+    pred_alerts: list[bool] = []
+    for rec, point in zip(records, z_points):
+        truth_alerts.append(bool(rec.get("osmotic_bin") == "hyper"))
+        pred_alerts.append(abs(point.z_scores.get("ec_ms_cm", 0.0)) >= 1.5)
+    return compute_safe_alert_metrics(truth_alerts, pred_alerts)
+
+
 def normalize_substrate_stream(
     bench_id: str,
     records: list[dict[str, Any]],
@@ -142,37 +201,8 @@ def normalize_substrate_stream(
             alert_metrics=empty_metrics,
         )
 
-    points: list[NormalizedSubstratePoint] = []
-    truth_alerts: list[bool] = []
-    pred_alerts: list[bool] = []
-    for rec in records:
-        z_scores: dict[str, float] = {}
-        for ch in SUBSTRATE_CHANNELS:
-            st = stats_by_ch[ch]
-            raw_val = rec.get(ch)
-            if (
-                st.is_empty
-                or raw_val is None
-                or isinstance(raw_val, bool)
-                or not math.isfinite(float(raw_val))
-            ):
-                z_scores[ch] = 0.0
-            elif st.is_zero_variance:
-                z_scores[ch] = 0.0
-            else:
-                z_scores[ch] = (float(raw_val) - st.mean) / st.std_safe
-
-        points.append(
-            NormalizedSubstratePoint(
-                event_id=str(rec.get("event_id", "")),
-                z_scores=z_scores,
-                zero_variance_channels=zero_var_channels,
-            )
-        )
-        truth_alerts.append(bool(rec.get("osmotic_bin") == "hyper"))
-        pred_alerts.append(abs(z_scores.get("ec_ms_cm", 0.0)) >= 1.5)
-
-    alert_metrics = compute_safe_alert_metrics(truth_alerts, pred_alerts)
+    points = build_normalized_points(records, stats_by_ch)
+    alert_metrics = compute_alert_balance_for_records(records, points)
     any_zero_var = any(st.is_zero_variance and not st.is_empty for st in stats_by_ch.values())
     status = "ZERO_VARIANCE_CLAMPED" if any_zero_var else "WELFORD_NORMALIZED"
 
@@ -180,7 +210,7 @@ def normalize_substrate_stream(
         bench_id=bench_id,
         sample_count=len(records),
         channel_stats=stats_by_ch,
-        points=tuple(points),
+        points=points,
         status=status,
         alert_metrics=alert_metrics,
     )

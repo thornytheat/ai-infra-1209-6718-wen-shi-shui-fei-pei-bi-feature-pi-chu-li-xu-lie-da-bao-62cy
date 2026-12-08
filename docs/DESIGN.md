@@ -15,6 +15,7 @@
 | `fert_batch_frame` | 掩码隔离的批不变水肥特征帧打包 | `POST /api/fert/features` | `src/fertigation_feats/fert_batch_frame/invariant_packer.py` | `tests/test_fert_batch_frame.py` |
 | `fert_contract_hub` | SQLite WAL 乐观锁升版回滚与哈希失效传播 | `CLI upgrade/rollback` / `POST /api/fert/contract/*` | `src/fertigation_feats/fert_contract_hub/version_ledger.py` | `tests/test_fert_contract_hub.py` |
 | `fert_feat_audit` | 配置指纹绑定审计归档与原子 JSON 导出 | `CLI audit` / `GET /api/fert/audit` | `src/fertigation_feats/fert_feat_audit/audit_archiver.py` | `tests/test_fert_feat_audit.py` |
+| `batch_resume` | 分片 Welford 检查点续跑、幂等批次台账、回滚口径裁定与内存基准/故障重放 | `CLI resume/bench/fault-replay` / `POST /api/fert/batches/resume` | `src/fertigation_feats/batch_resume/resume_service.py`、`adjudicator.py` | `tests/test_batch_resume.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -27,11 +28,14 @@
 | 探头短路输出超物理范围脉冲与高置信噪声 | 未校准 Logits 放行错误读数进入推荐帧 | 温度缩放校准 + Helmholtz 自由能叠加物理边界能量惩罚触发三级兜底 | `src/fertigation_feats/probe_drop_mux/zone_probe_fallback.py` | `tests/test_probe_drop_mux.py::TestProbeDropMux::test_ood_sensor_burst_triggers_fallback` |
 | 混合长度温室床位拼批导致特征漂移 | 填充位或跨样本均值污染单条温室特征输出 | 锁定单样本统计量并在池化层严格乘以 `attention_mask` 后按有效步数归一化 | `src/fertigation_feats/fert_batch_frame/invariant_packer.py` | `tests/test_fert_batch_frame.py::TestFertBatchFrame::test_batch_invariance_single_vs_padded_batch` |
 | 契约升版或回滚后下游仍复用旧规则缓存 | 特征分箱与 OOD 门限与当前契约脱节 | 规范化计算 `config_hash` 并经由注册表联动失效 `ec_schema_bridge`、`probe_drop_mux`、`fert_feat_audit` | `src/fertigation_feats/fert_contract_hub/version_ledger.py` | `tests/test_fert_contract_hub.py::TestFertContractHub::test_config_hash_invalidation_propagates` |
+| 万条读数装配中途断线/进程重启 | 全批重算错过滴灌窗口；已算结果可能绑定作废配方；重试导致同一批重复入账 | 分片持久化累计 Welford 状态与紧凑特征行检查点；`idempotency_key` 唯一台账 + 单事务审计入账；裁定器按 `config_hash` 逐段判定可复用前缀，`pinned`/`active` 两模式保证帧内单一口径；分片落盘后清空内容缓存 | `src/fertigation_feats/batch_resume/resume_service.py`、`adjudicator.py` | `tests/test_batch_resume.py::TestResumeEquivalenceAndIdempotency` / `TestRollbackAdjudicationScenarios` / `TestMemoryClaim` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：SQLite WAL 内 `version_num` 严格单调递增，每次升版或回滚均生成新的 SHA-256 `config_hash` 并同步刷新 3 个下游模块缓存世代。
 - **批不变与确定性重放**：任意温室床位在 `batch=1` 独立装配与混合长短 `batch=N` 动态填充装配下，有效时间步特征向量与池化向量差值 `< 1e-9`。
 - **防穿越与原子落盘**：在决策时刻 `decision_ts` 之后追加或篡改未来数据不改变当前特征输出；审计导出通过同目录临时文件 + `os.replace` 保证原子性。
+- **续跑等价与 exactly-once 入账**：同一 `config_hash` 口径下，分片中断后续跑的 EC 方差、施肥紧迫分、池化向量与帧摘要与同版整批逐位一致；同一 `idempotency_key` 的任意次重试只产生一条审计记录并回放同一完整帧。
+- **口径单一性与内存边界**：续跑帧的全部贡献分段共享同一 `config_hash`，回滚后旧口径分段必须被判废重算或整批钉扎原口径；万条读数流式续跑的 `tracemalloc` 峰值不超过整批物化重算的 70%。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线自足运行，不依赖第三方机器学习包或外部权重服务。
