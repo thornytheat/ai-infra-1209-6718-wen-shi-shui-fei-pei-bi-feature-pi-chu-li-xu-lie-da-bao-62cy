@@ -1,0 +1,117 @@
+{
+  "request_id": "fgf-normal-batch-20261206-0800",
+  "decision_ts": "2026-12-06T08:00:00Z",
+  "target_version": "v3",
+  "feature_dag": {
+    "ec_ms_cm": [],
+    "ph": [],
+    "substrate_temp_c": [],
+    "moisture_kpa": [],
+    "osmotic_pressure_mpa": ["ec_ms_cm", "substrate_temp_c"],
+    "ph_drift_delta": ["ph"],
+    "ca_k_antagonism": ["ec_ms_cm", "osmotic_pressure_mpa"],
+    "dosing_urgency_index": ["osmotic_pressure_mpa", "ph_drift_delta", "moisture_kpa", "ca_k_antagonism"]
+  },
+  "benches": [
+    {
+      "bench_id": "bench_a1",
+      "zone_id": "zone_a_tomato",
+      "crop_stage": "fruiting",
+      "schema_version": "v3",
+      "events": [
+        {
+          "event_id": "evt-a1-01",
+          "event_ts": "2026-12-06T07:15:00Z",
+          "ec_ms_cm": 2.72,
+          "ph": 5.82,
+          "substrate_temp_c": 21.3,
+          "moisture_kpa": 14.2,
+          "nitrate_meq_l": 12.1,
+          "phosphate_meq_l": 1.8,
+          "potassium_meq_l": 7.9,
+          "calcium_meq_l": 8.3,
+          "magnesium_meq_l": 3.0,
+          "probe_logits": [2.4, -0.8],
+          "probe_online": true
+        },
+        {
+          "event_id": "evt-a1-02",
+          "event_ts": "2026-12-06T15:35:00+08:00",
+          "ec_ms_cm": 2.84,
+          "ph": 5.88,
+          "substrate_temp_c": 21.7,
+          "moisture_kpa": 15.1,
+          "nitrate_meq_l": 12.4,
+          "phosphate_meq_l": 1.9,
+          "potassium_meq_l": 8.2,
+          "calcium_meq_l": 8.1,
+          "magnesium_meq_l": 3.1,
+          "probe_logits": [2.7, -1.1],
+          "probe_online": true
+        },
+        {
+          "event_id": "evt-a1-03",
+          "event_ts": "2026-12-06T07:55:00Z",
+          "ec_ms_cm": 2.91,
+          "ph": 5.91,
+          "substrate_temp_c": 22.0,
+          "moisture_kpa": 15.8,
+          "nitrate_meq_l": 12.0,
+          "phosphate_meq_l": 1.85,
+          "potassium_meq_l": 8.5,
+          "calcium_meq_l": 8.0,
+          "magnesium_meq_l": 3.2,
+          "probe_logits": [2.9, -1.2],
+          "probe_online": true
+        }
+      ]
+    },
+    {
+      "bench_id": "bench_b2",
+      "zone_id": "zone_b_cucumber",
+      "crop_stage": "flowering",
+      "schema_version": "v1",
+      "events": [
+        {
+          "event_id": "evt-b2-01",
+          "event_ts": "2026-12-06T07:20:00Z",
+          "ec_ms_cm": 2.25,
+          "ph": 5.92,
+          "substrate_temp_c": 22.4,
+          "moisture_kpa": 11.4,
+          "probe_logits": [2.1, -0.6],
+          "probe_online": true
+        },
+        {
+          "event_id": "evt-b2-02",
+          "event_ts": "2026-12-06T07:50:00Z",
+          "ec_ms_cm": 2.38,
+          "ph": 5.96,
+          "substrate_temp_c": 22.9,
+          "moisture_kpa": 12.1,
+          "probe_logits": [2.3, -0.9],
+          "probe_online": true
+        }
+      ]
+    },
+    {
+      "bench_id": "bench_c1",
+      "zone_id": "zone_c_strawberry",
+      "crop_stage": "vegetative",
+      "schema_version": "v2",
+      "events": [
+        {
+          "event_id": "evt-c1-01",
+          "event_ts": "2026-12-06T07:45:00Z",
+          "ec_ms_cm": 1.62,
+          "ph": 5.74,
+          "substrate_temp_c": 18.8,
+          "moisture_kpa": 16.2,
+          "osmotic_bin": "optimal",
+          "probe_logits": [2.2, -0.7],
+          "probe_online": true
+        }
+      ]
+    }
+  ]
+}

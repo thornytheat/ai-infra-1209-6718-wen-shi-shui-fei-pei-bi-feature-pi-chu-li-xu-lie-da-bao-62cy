@@ -1,0 +1,19 @@
+services:
+  fertigation-feats:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${FGF_HOST_PORT:-19218}:8000"
+    environment:
+      FGF_HOST: "0.0.0.0"
+      FGF_PORT: "8000"
+      FGF_DB_PATH: "/app/data/fertigation_feats.sqlite3"
+      FGF_POLICY_PATH: "/app/configs/fertigation_policy.json"
+      FGF_ZONES_PATH: "/app/configs/greenhouse_zones.json"
+    volumes:
+      - fgf_feats_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  fgf_feats_data:

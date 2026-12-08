@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fertigation-feats"
+version = "1.0.0"
+description = "Greenhouse drip fertigation EC/pH real-time feature pipeline with contract versioning and three-tier probe dropout fallback"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+fertigation-feats = "fertigation_feats.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

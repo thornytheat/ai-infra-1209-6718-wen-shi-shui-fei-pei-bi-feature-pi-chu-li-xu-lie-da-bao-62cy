@@ -1,0 +1,26 @@
+{
+  "revisions": [
+    {
+      "contract_id": "greenhouse_fertigation_main",
+      "expected_version": 1,
+      "target_version": "v2",
+      "author": "agronomy_lead",
+      "note": "Activate v2 stage-aware EC osmotic bin rules for winter fruiting cycle",
+      "rules_patch": {
+        "ph_target_band": [5.5, 6.4],
+        "ood_energy_threshold": -1.15
+      }
+    },
+    {
+      "contract_id": "greenhouse_fertigation_main",
+      "expected_version": 2,
+      "target_version": "v3",
+      "author": "agronomy_lead",
+      "note": "Enable v3 NPK + Ca/Mg ion antagonism ratio features",
+      "rules_patch": {
+        "antagonism_k_ca_mg_warn": 1.38,
+        "ood_energy_threshold": -1.10
+      }
+    }
+  ]
+}

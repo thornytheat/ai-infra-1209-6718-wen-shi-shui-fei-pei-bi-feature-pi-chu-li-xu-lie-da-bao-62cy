@@ -1,0 +1,97 @@
+{
+  "policy_id": "greenhouse_fertigation_policy_2026",
+  "default_contract_version": "v2",
+  "supported_generations": ["v1", "v2", "v3"],
+  "welford_eps": 1e-8,
+  "batch_tolerance": 1e-9,
+  "calibration": {
+    "temperature": 1.35,
+    "ood_energy_threshold": -1.15,
+    "min_reliability_prob": 0.42
+  },
+  "physical_bounds": {
+    "ec_ms_cm": [0.15, 6.80],
+    "ph": [4.20, 8.20],
+    "substrate_temp_c": [5.0, 42.0],
+    "moisture_kpa": [2.0, 95.0]
+  },
+  "generations": {
+    "v1": {
+      "version_number": 1,
+      "required_fields": ["ec_ms_cm", "ph", "substrate_temp_c", "moisture_kpa"],
+      "osmotic_scale": 0.36
+    },
+    "v2": {
+      "version_number": 2,
+      "required_fields": ["ec_ms_cm", "ph", "substrate_temp_c", "moisture_kpa", "crop_stage", "osmotic_bin"],
+      "osmotic_bins_by_stage": {
+        "seedling": [
+          {"label": "hypo", "low": 0.0, "high": 0.9},
+          {"label": "optimal", "low": 0.9, "high": 1.6},
+          {"label": "elevated", "low": 1.6, "high": 2.4},
+          {"label": "hyper", "low": 2.4, "high": 100.0}
+        ],
+        "vegetative": [
+          {"label": "hypo", "low": 0.0, "high": 1.4},
+          {"label": "optimal", "low": 1.4, "high": 2.3},
+          {"label": "elevated", "low": 2.3, "high": 3.2},
+          {"label": "hyper", "low": 3.2, "high": 100.0}
+        ],
+        "flowering": [
+          {"label": "hypo", "low": 0.0, "high": 1.8},
+          {"label": "optimal", "low": 1.8, "high": 2.8},
+          {"label": "elevated", "low": 2.8, "high": 3.8},
+          {"label": "hyper", "low": 3.8, "high": 100.0}
+        ],
+        "fruiting": [
+          {"label": "hypo", "low": 0.0, "high": 2.1},
+          {"label": "optimal", "low": 2.1, "high": 3.4},
+          {"label": "elevated", "low": 3.4, "high": 4.5},
+          {"label": "hyper", "low": 4.5, "high": 100.0}
+        ]
+      },
+      "ph_target_band": [5.5, 6.4]
+    },
+    "v3": {
+      "version_number": 3,
+      "required_fields": [
+        "ec_ms_cm", "ph", "substrate_temp_c", "moisture_kpa",
+        "crop_stage", "osmotic_bin", "npk_shares", "ca_mg_k_antagonism", "osmotic_mpa"
+      ],
+      "osmotic_bins_by_stage": {
+        "seedling": [
+          {"label": "hypo", "low": 0.0, "high": 0.9},
+          {"label": "optimal", "low": 0.9, "high": 1.6},
+          {"label": "elevated", "low": 1.6, "high": 2.4},
+          {"label": "hyper", "low": 2.4, "high": 100.0}
+        ],
+        "vegetative": [
+          {"label": "hypo", "low": 0.0, "high": 1.4},
+          {"label": "optimal", "low": 1.4, "high": 2.3},
+          {"label": "elevated", "low": 2.3, "high": 3.2},
+          {"label": "hyper", "low": 3.2, "high": 100.0}
+        ],
+        "flowering": [
+          {"label": "hypo", "low": 0.0, "high": 1.8},
+          {"label": "optimal", "low": 1.8, "high": 2.8},
+          {"label": "elevated", "low": 2.8, "high": 3.8},
+          {"label": "hyper", "low": 3.8, "high": 100.0}
+        ],
+        "fruiting": [
+          {"label": "hypo", "low": 0.0, "high": 2.1},
+          {"label": "optimal", "low": 2.1, "high": 3.4},
+          {"label": "elevated", "low": 3.4, "high": 4.5},
+          {"label": "hyper", "low": 4.5, "high": 100.0}
+        ]
+      },
+      "ph_target_band": [5.6, 6.3],
+      "stage_npk_targets": {
+        "seedling": {"N": 0.42, "P": 0.24, "K": 0.34},
+        "vegetative": {"N": 0.48, "P": 0.18, "K": 0.34},
+        "flowering": {"N": 0.30, "P": 0.28, "K": 0.42},
+        "fruiting": {"N": 0.26, "P": 0.20, "K": 0.54}
+      },
+      "antagonism_k_ca_mg_warn": 1.45
+    }
+  }
+}
